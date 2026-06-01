@@ -5,9 +5,10 @@ Eval runner shipped inside every generated skill as scripts/run_evals.py.
 A generated skill carries its own loss function in evals/<skill>.eval.md: a set
 of binary checks (each graded by a shell command or flagged for an LLM judge)
 plus a handful of golden cases. This runner turns that spec into a deterministic
-regression gate and a shape validator. It executes only the `command` checks; it
-does NOT run the skill itself (no rollout harness) and does NOT grade `llm-judge`
-checks — those are printed as a checklist for an agent or autoresearch-universal.
+regression gate, a shape validator, and — when the spec declares a `run` command —
+an end-to-end rollout harness that executes the skill on each golden input and
+scores the real output. It still does NOT grade `llm-judge` checks — those are
+printed as a checklist for an agent or autoresearch-universal.
 
 Modes:
     python3 scripts/run_evals.py                 # run command checks against the
@@ -16,11 +17,23 @@ Modes:
     python3 scripts/run_evals.py --validate      # check the spec is well-formed
     python3 scripts/run_evals.py --output OUT [--case ID]
                                                  # score a real produced output
+    python3 scripts/run_evals.py --rollout [--promote] [--timeout N] [--case ID]
+                                                 # run the skill (spec's `run`
+                                                 # command) on each golden input,
+                                                 # then score the produced output;
+                                                 # --promote captures the first
+                                                 # passing output as the baseline
+                                                 # for pending-first-green cases
     python3 scripts/run_evals.py --json          # machine-readable result
 
+The spec's optional `run` field is a command template binding {input} (the golden
+case input path) and {output} (a produced-output path). Example:
+    "run": "python3 scripts/run_pipeline.py --input {input} --output {output}"
+
 Exit codes:
-    0 - all run command checks passed (or --validate found no errors)
-    1 - a command check failed, or the spec is malformed
+    0 - all checks passed (or --validate found no errors, or --rollout had nothing
+        to run because the spec declares no `run` command)
+    1 - a check failed, a rollout case errored, or the spec is malformed
     2 - no eval spec found
 """
 
@@ -30,13 +43,17 @@ import argparse
 import json
 import re
 import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 VALID_TYPES = ("command", "llm-judge")
 MIN_GOLDEN_CASES = 3
 OUTPUT_PLACEHOLDER = "{output}"
+INPUT_PLACEHOLDER = "{input}"
+DEFAULT_ROLLOUT_TIMEOUT = 120
 
 _JSON_BLOCK = re.compile(r"```json\s*\n(.*?)\n```", re.DOTALL)
 
@@ -72,6 +89,15 @@ def validate_spec(spec: dict, skill_dir: Path) -> list[str]:
 
     if not spec.get("skill"):
         errors.append("missing 'skill' name")
+
+    # Optional `run` command (enables --rollout). Absent is fine; if present it
+    # must be a non-empty string that knows where to write the produced output.
+    if "run" in spec:
+        run_cmd = spec.get("run")
+        if not isinstance(run_cmd, str) or not run_cmd.strip():
+            errors.append("'run' must be a non-empty string when present")
+        elif OUTPUT_PLACEHOLDER not in run_cmd:
+            errors.append(f"'run' must contain the {OUTPUT_PLACEHOLDER} placeholder")
 
     criteria = spec.get("criteria")
     if not isinstance(criteria, list) or not criteria:
@@ -180,6 +206,103 @@ def run_command_checks(
     return {"passed": passed, "failed": failed, "skipped": skipped, "checks": results}
 
 
+def _expected_baseline_path(evals_dir: Path, case: dict) -> Path:
+    """Where a promoted baseline is written for a case.
+
+    Uses the case's declared `expected` path when present; otherwise the
+    conventional golden/<case-id>/expected.json.
+    """
+    expected = case.get("expected")
+    if expected:
+        return evals_dir / expected
+    return evals_dir / "golden" / case.get("id", "case") / "expected.json"
+
+
+def _run_skill(run_cmd: str, input_path: Path | None, output_path: Path, skill_dir: Path, timeout: int) -> bool:
+    """Execute the skill's `run` command for one case.
+
+    Binds {input}/{output} placeholders and runs from the skill root. Returns
+    True only on exit code 0 within the timeout. Mirrors _run_one's shell form
+    and the timeout= convention used elsewhere (review_staleness, export_utils).
+    """
+    bound = run_cmd.replace(OUTPUT_PLACEHOLDER, shlex.quote(str(output_path)))
+    if INPUT_PLACEHOLDER in bound:
+        if input_path is None:
+            return False
+        bound = bound.replace(INPUT_PLACEHOLDER, shlex.quote(str(input_path)))
+    try:
+        proc = subprocess.run(  # noqa: S602
+            bound, shell=True, cwd=str(skill_dir), capture_output=True, timeout=timeout
+        )
+    except subprocess.TimeoutExpired:
+        return False
+    return proc.returncode == 0
+
+
+def run_rollout(
+    spec: dict,
+    skill_dir: Path,
+    *,
+    promote: bool = False,
+    only_case: str | None = None,
+    timeout: int = DEFAULT_ROLLOUT_TIMEOUT,
+) -> dict:
+    """Run the skill end-to-end on each golden input, then score the real output.
+
+    For each golden case the spec's `run` command produces an output into a temp
+    file; that output is then scored through the same command criteria used by
+    run_command_checks. When `promote` is set, a pending-first-green case whose
+    run and checks all pass has its produced output captured as the `expected`
+    baseline.
+
+    Returns {passed, failed, errors, promoted, checks}. `errors` counts cases
+    whose `run` command itself failed or timed out (their checks are not scored).
+    """
+    evals_dir = skill_dir / "evals"
+    run_cmd = spec.get("run")
+    passed = failed = errors = 0
+    promoted: list[str] = []
+    checks: list[dict] = []
+
+    for case in spec.get("golden", []):
+        case_id = case.get("id", "?")
+        if only_case and case_id != only_case:
+            continue
+
+        inp = case.get("input")
+        input_path = (evals_dir / inp) if inp else None
+
+        with tempfile.TemporaryDirectory() as td:
+            produced = Path(td) / "output"
+            ok = _run_skill(run_cmd, input_path, produced, skill_dir, timeout)
+            if not ok or not produced.exists():
+                errors += 1
+                checks.append({"case": case_id, "criterion": "<run>", "status": "error"})
+                continue
+
+            scored = run_command_checks(spec, skill_dir, output=produced, only_case=case_id)
+            passed += scored["passed"]
+            failed += scored["failed"]
+            checks.extend(scored["checks"])
+
+            is_pending = case.get("expected") is None and (
+                case.get("expected_status") == "pending-first-green"
+            )
+            if promote and is_pending and scored["failed"] == 0 and scored["passed"] > 0:
+                dest = _expected_baseline_path(evals_dir, case)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(produced, dest)
+                promoted.append(case_id)
+
+    return {
+        "passed": passed,
+        "failed": failed,
+        "errors": errors,
+        "promoted": promoted,
+        "checks": checks,
+    }
+
+
 def llm_judge_criteria(spec: dict) -> list[dict]:
     """Return the criteria that require an LLM judge (not run by this script)."""
     return [c for c in spec.get("criteria", []) if c.get("type") == "llm-judge"]
@@ -201,6 +324,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--validate", action="store_true", help="Only check the spec is well-formed.")
     parser.add_argument("--output", default=None, help="Produced output to score against (binds {output}).")
     parser.add_argument("--case", default=None, help="Restrict scoring to this golden case id.")
+    parser.add_argument(
+        "--rollout",
+        action="store_true",
+        help="Run the skill (spec's 'run' command) on each golden input, then score the output.",
+    )
+    parser.add_argument(
+        "--promote",
+        action="store_true",
+        help="With --rollout: capture the first passing output as the baseline for pending-first-green cases.",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=DEFAULT_ROLLOUT_TIMEOUT,
+        help=f"With --rollout: per-case run timeout in seconds (default {DEFAULT_ROLLOUT_TIMEOUT}).",
+    )
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
     args = parser.parse_args(argv)
 
@@ -236,9 +375,35 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"error": head, "errors": errors}) if args.json else head, file=sys.stderr)
         return 1
 
+    judges = llm_judge_criteria(spec)
+
+    if args.rollout:
+        if not spec.get("run"):
+            msg = "rollout unavailable: spec has no 'run' command"
+            print(json.dumps({"rollout": "unavailable", "reason": msg}) if args.json else msg)
+            return 0
+        result = run_rollout(
+            spec, skill_dir, promote=args.promote, only_case=args.case, timeout=args.timeout
+        )
+        if args.json:
+            print(json.dumps({**result, "llm_judge": [c["id"] for c in judges]}, indent=2))
+        else:
+            for check in result["checks"]:
+                print(f"  [{check['status']:>7}] {check['case']} :: {check['criterion']}")
+            print(
+                f"\nrollout: {result['passed']} passed, {result['failed']} failed, "
+                f"{result['errors']} errored"
+            )
+            if result["promoted"]:
+                print(f"promoted baselines: {', '.join(result['promoted'])}")
+            if judges:
+                print("\nllm-judge checks (evaluate manually or via /autoresearch-universal):")
+                for crit in judges:
+                    print(f"  - {crit['id']}: {crit['text']}")
+        return 1 if (result["failed"] or result["errors"]) else 0
+
     output = Path(args.output).resolve() if args.output else None
     result = run_command_checks(spec, skill_dir, output=output, only_case=args.case)
-    judges = llm_judge_criteria(spec)
 
     if args.json:
         print(json.dumps({**result, "llm_judge": [c["id"] for c in judges]}, indent=2))
